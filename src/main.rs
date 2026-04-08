@@ -1,99 +1,134 @@
-use std::any::Any;
 use std::rc::Rc;
 use std::cell::RefCell;
+use std::time::Instant;
 
-/// Trait to unify heterogeneous nodes
-trait AnyNode {
-    fn run_any(&self) -> Box<dyn Any>;
+// Leaf node trait
+trait Node<T> {
+    fn run(&self) -> T;
 }
 
-/// Typed node with memoization
-struct Node<T> {
-    dependencies: Vec<Rc<dyn AnyNode>>,
-    executable: Box<dyn Fn(Vec<Box<dyn Any>>) -> T>,
+// ---------------- Leaf Nodes ----------------
+
+struct Leaf<T, F: Fn() -> T> {
+    executable: F,
     cached_result: RefCell<Option<T>>,
 }
 
-impl<T: 'static + Clone> Node<T> {
-    /// Create a new Node
-    fn new(
-        dependencies: Vec<Rc<dyn AnyNode>>,
-        executable: Box<dyn Fn(Vec<Box<dyn Any>>) -> T>,
-    ) -> Rc<Self> {
-        Rc::new(Node {
-            dependencies,
+impl<T: Clone, F: Fn() -> T> Leaf<T, F> {
+    fn new(executable: F) -> Rc<Self> {
+        Rc::new(Leaf {
             executable,
             cached_result: RefCell::new(None),
         })
     }
+}
 
-    /// Run the node and return typed result
+impl<T: Clone, F: Fn() -> T> Node<T> for Leaf<T, F> {
     fn run(&self) -> T {
-        // Return cached result if available
         if let Some(result) = self.cached_result.borrow().as_ref() {
             return result.clone();
         }
-
-        // Run dependencies
-        let dep_results: Vec<Box<dyn Any>> = self.dependencies
-            .iter()
-            .map(|d| d.run_any())
-            .collect();
-
-        let result = (self.executable)(dep_results);
+        let result = (self.executable)();
         *self.cached_result.borrow_mut() = Some(result.clone());
         result
     }
 }
 
-/// Implement AnyNode for all Node<T>
-impl<T: 'static + Clone> AnyNode for Node<T> {
-    fn run_any(&self) -> Box<dyn Any> {
-        Box::new(self.run())
+// ---------------- Internal Nodes ----------------
+
+struct InternalNode<A, T, F: Fn(&A) -> T> {
+    dep: Rc<dyn Node<A>>,
+    executable: F,
+    cached_result: RefCell<Option<T>>,
+}
+
+impl<A: Clone, T: Clone, F: Fn(&A) -> T> InternalNode<A, T, F> {
+    fn new(dep: Rc<dyn Node<A>>, executable: F) -> Rc<Self> {
+        Rc::new(InternalNode {
+            dep,
+            executable,
+            cached_result: RefCell::new(None),
+        })
     }
 }
 
+impl<A: Clone, T: Clone, F: Fn(&A) -> T> Node<T> for InternalNode<A, T, F> {
+    fn run(&self) -> T {
+        if let Some(result) = self.cached_result.borrow().as_ref() {
+            return result.clone();
+        }
+        let dep_result = self.dep.run();
+        let result = (self.executable)(&dep_result);
+        *self.cached_result.borrow_mut() = Some(result.clone());
+        result
+    }
+}
+
+// ---------------- Two-Input Nodes ----------------
+
+struct InternalNode2<A, B, T, F: Fn(&A, &B) -> T> {
+    dep_a: Rc<dyn Node<A>>,
+    dep_b: Rc<dyn Node<B>>,
+    executable: F,
+    cached_result: RefCell<Option<T>>,
+}
+
+impl<A: Clone, B: Clone, T: Clone, F: Fn(&A, &B) -> T> InternalNode2<A, B, T, F> {
+    fn new(dep_a: Rc<dyn Node<A>>, dep_b: Rc<dyn Node<B>>, executable: F) -> Rc<Self> {
+        Rc::new(InternalNode2 {
+            dep_a,
+            dep_b,
+            executable,
+            cached_result: RefCell::new(None),
+        })
+    }
+}
+
+impl<A: Clone, B: Clone, T: Clone, F: Fn(&A, &B) -> T> Node<T> for InternalNode2<A, B, T, F> {
+    fn run(&self) -> T {
+        if let Some(result) = self.cached_result.borrow().as_ref() {
+            return result.clone();
+        }
+        let a = self.dep_a.run();
+        let b = self.dep_b.run();
+        let result = (self.executable)(&a, &b);
+        *self.cached_result.borrow_mut() = Some(result.clone());
+        result
+    }
+}
+
+// ---------------- Main ----------------
+
 fn main() {
-    // Leaf node: vector of numbers
-    let numbers_node = Node::new(
-        Vec::new(),
-        Box::new(|_deps| vec![1, 2, 3, 4, 5])
-    );
+    // --- DAG Version ---
+    let start_dag = Instant::now();
 
-    // Leaf node: a "random" number
-    let random_node = Node::new(
-        Vec::new(),
-        Box::new(|_deps| 42)
-    );
+    let numbers_node = Leaf::new(|| vec![1, 2, 3, 4, 5]);
+    let random_node = Leaf::new(|| 42);
 
-    // Node: sum of numbers
-    let sum_node = Node::new(
-        vec![numbers_node.clone()],
-        Box::new(|deps| {
-            let numbers = deps[0].downcast_ref::<Vec<i32>>().unwrap();
-            numbers.iter().sum::<i32>()
-        })
-    );
+    let sum_node = InternalNode::new(numbers_node.clone(), |numbers: &Vec<i32>| {
+        numbers.iter().sum::<i32>()
+    });
 
-    // Node: sum + random offset
-    let offset_node = Node::new(
-        vec![sum_node.clone(), random_node.clone()],
-        Box::new(|deps| {
-            let sum = deps[0].downcast_ref::<i32>().unwrap();
-            let rand = deps[1].downcast_ref::<i32>().unwrap();
-            sum + rand
-        })
-    );
+    let offset_node =
+        InternalNode2::new(sum_node.clone(), random_node.clone(), |sum, rand| sum + rand);
 
-    // Terminal node: print the result
-    let print_node = Node::new(
-        vec![offset_node.clone()],
-        Box::new(|deps| {
-            let total = deps[0].downcast_ref::<i32>().unwrap();
-            println!("The total sum + random offset is {}", total);
-        })
-    );
+    let print_node = InternalNode::new(offset_node.clone(), |total: &i32| {
+        println!("DAG result: {}", total);
+        *total
+    });
 
-    // Execute the DAG starting from the terminal node
     print_node.run();
+    let elapsed_dag = start_dag.elapsed();
+    println!("DAG execution took: {:?}", elapsed_dag);
+
+    // --- Normal Version ---
+    let start_normal = Instant::now();
+    let numbers = vec![1, 2, 3, 4, 5];
+    let sum: i32 = numbers.iter().sum();
+    let random = 42;
+    let total = sum + random;
+    println!("Normal result: {}", total);
+    let elapsed_normal = start_normal.elapsed();
+    println!("Normal execution took: {:?}", elapsed_normal);
 }
